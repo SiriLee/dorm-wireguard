@@ -1,0 +1,13 @@
+# 真实配置含私钥，不入库
+server/wg0.conf
+server/*.key
+clients/*.conf
+clients/*.key
+*.pub
+*.bak
+
+# 二维码（编码了私钥）
+*.png
+
+# 例外：模板
+!*.example
