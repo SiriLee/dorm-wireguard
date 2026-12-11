@@ -231,7 +231,25 @@ PersistentKeepalive = 25
 
 **症状**：客户端显示「发送有字节、接收 0 字节」，服务端 `wg0` 完全没有流量，`wg show` 里 peer 没有握手。
 
-**原因**：WSL2 的 mirrored networking 模式不把入站 UDP 投递给**内核态 socket**。`wireguard.ko` 的 socket 跑在内核里，所以收不到；普通用户态进程的 socket 正常。参见 [microsoft/WSL#10842](https://github.com/microsoft/WSL/issues/10842)。
+**机制（源码级）**：镜像模式由 `src/linux/init/GnsPortTracker.cpp` 通过 seccomp 拦截 `bind()` / `listen()`，借此向 Windows 宿主登记「这个端口需要被镜像」。**内核自己创建的 socket 不经过这两个调用**，端口从未登记，入站包就不会被转发。VXLAN、GENEVE、WireGuard 设备 socket 都受影响。
+
+**官方状态**：issue [microsoft/WSL#10842](https://github.com/microsoft/WSL/issues/10842) 自 2023-11 起仍为 **open**，2026-11 在 WSL 3.0.5 / kernel 6.18.58.1 上仍可复现。这是「缺失的功能」而非待修的 bug，不要指望短期修复。
+
+**两种解法**：
+
+1. **用户态实现**（本仓库 `up-userspace.sh`）：socket 由普通进程持有，走正常的 bind 登记，稳定可靠。代价是多一个常驻进程，吞吐略低于内核实现。
+2. **内核实现 + 一次「假绑定」**（更轻）：接口建立后，用用户态尝试绑定同一个 UDP 端口。绑定必然失败，但登记已经完成：
+
+```python
+import socket
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+try:
+    s.bind(("0.0.0.0", 51820))
+except OSError as e:
+    print(e)   # [Errno 98] Address already in use —— 预期之内
+```
+
+宿主的对账逻辑只要发现仍有 socket 占用该端口就会保留登记，内核 socket 也算。**发行版重启后需要重做一次。**
 
 **排查结论的推导方式**（其他环境也适用）：
 
