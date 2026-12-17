@@ -7,7 +7,7 @@
 #   sudo wg-peer list          列出设备
 #
 # add 的 stdout 只有配置本身，提示信息全部走 stderr，因此可以：
-#   sudo wg-peer add slev-phone > slev-phone.conf
+#   sudo wg-peer add <name> > <name>.conf
 set -euo pipefail
 
 WG_IF=wg0
