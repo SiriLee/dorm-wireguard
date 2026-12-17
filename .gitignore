@@ -11,3 +11,7 @@ clients/*.key
 
 # 例外：模板
 !*.example
+
+# 私密层（本机实例取值），只有 local/README.md 入库
+local/*
+!local/README.md
