@@ -76,8 +76,8 @@ python3 -m http.server 18080 --bind 0.0.0.0
 
 四件事：
 
-1. **密钥**：每台设备一对 Curve25519 密钥。`[Interface]` 放本机私钥，`[Peer]` 放**对方**公钥。**服务端只需要客户端公钥**，永远不需要客户端私钥。
-2. **隧道**：UDP 承载加密后的 IP 包；未认证的包静默丢弃。
+1. **密钥**：每台设备一对 Curve25519 密钥。`[Interface]` 放本机私钥，`[Peer]` 放**对方**公钥。**服务端只需要客户端公钥**，永远不需要客户端私钥。握手时双方用自己的私钥 + 对方公钥互相证明身份，未认证的包静默丢弃。
+2. **隧道**：UDP 承载加密后的 IP 包。
 3. **分流**：客户端 `AllowedIPs` 只写隧道网段和局域网网段，其余流量仍走本地。
 4. **转发 + NAT**：服务端开 `ip_forward`，对 `wg0 → 网卡` 做 MASQUERADE。局域网其他机器看到请求来自服务器，无需任何改动。
 
@@ -119,91 +119,144 @@ python3 -m http.server 18080 --bind 0.0.0.0
 
 同时在 DHCP 里**保留** `<LAN_IP>`。
 
-### 3.2 一键脚本
-
-仓库的 `scripts/` 有两个文件：`setup.sh`（初始化）和 `wg-peer`（日常管理）。
-
-**部署前先改 `scripts/wg-peer` 顶部的两行**（对照 `local/instance.md`）：
+### 3.2 安装
 
 ```bash
-ENDPOINT=<DOMAIN>:<WG_PORT>
-LAN_SUBNET=<LAN_SUBNET>
+sudo apt-get update && sudo apt-get install -y wireguard
 ```
 
-然后把 `scripts/` 放到服务器上，执行：
+### 3.3 写服务端配置
+
+`wg-quick` 的 systemd 单元固定读取 `/etc/wireguard/<接口名>.conf`。
 
 ```bash
-scp -r scripts/ <user>@<host>:~/
-ssh <host>
-sudo ~/scripts/setup.sh
+sudo install -d -m 755 /etc/wireguard
+sudo install -m 600 server/wg0.conf.example /etc/wireguard/wg0.conf
 ```
 
-`setup.sh` 每一步的作用：
-
-| 步骤 | 作用 |
-|---|---|
-| 安装 `wireguard` | 提供 `wg`、`wg-quick` |
-| 检测默认网卡 | 写进 NAT 规则 |
-| 生成服务端密钥，写 `/etc/wireguard/wg0.conf`（600） | 含 `Address`、`ListenPort`、`MTU`、`PostUp/PostDown` 的 NAT 规则 |
-| 写 `/etc/sysctl.d/99-wireguard.conf` 并生效 | `net.ipv4.ip_forward=1` |
-| 安装 `/usr/local/bin/wg-peer` | 管理脚本 |
-| ufw 规则 | 见下 |
-| `systemctl enable --now wg-quick@wg0` | 开机自启；启动时自动加 NAT 规则 |
-
-ufw 四条规则各自的作用：
+然后需要填入两个值：
 
 ```bash
-sudo ufw allow <WG_PORT>/udp                       # 放行隧道端口
-sudo ufw allow in on wg0                           # VPN 客户端访问服务器自身服务
-sudo ufw route allow in on wg0 out on <WAN_IF>     # 转发到局域网其他机器
-sudo ufw route allow in on <WAN_IF> out on wg0     # 回程
+wg genkey                          # 生成服务端私钥，填进 PrivateKey
+ip -4 route show default           # 看 default 那行的 dev，填 <WAN_IF>
+sudoedit /etc/wireguard/wg0.conf
 ```
 
-> 默认 `wg0` 入站全放行，等于「VPN 即内网」；要收紧就改成具体端口。
+配置内容：
 
-### 3.3 确认服务
+```ini
+[Interface]
+Address    = <WG_SERVER_IP>/24     # 服务端在隧道里的地址
+ListenPort = <WG_PORT>             # 监听的 UDP 端口
+PrivateKey = <SERVER_PRIVATE_KEY>  # 上一步 wg genkey 的输出
+MTU        = 1412                  # PPPoE（WAN 1492）留的安全余量，1500 的线路可用 1420
+
+PostUp   = iptables -t nat -A POSTROUTING -s <WG_SUBNET> -o <WAN_IF> -j MASQUERADE
+PostDown = iptables -t nat -D POSTROUTING -s <WG_SUBNET> -o <WAN_IF> -j MASQUERADE
+```
+
+- `PostUp` / `PostDown` 由 `wg-quick` 在启动 / 停止时执行；
+- `MASQUERADE` 把来自隧道的包源地址改写成服务器的 LAN 地址，局域网里其他机器不需要做任何配置；
+- `wg0.conf` 必须是 `root:root 600`；该文件含私钥，不入库。
+- peer 在下一节添加，此时文件里只有 `[Interface]`。
+
+### 3.4 开启转发
 
 ```bash
+echo 'net.ipv4.ip_forward=1' | sudo tee /etc/sysctl.d/99-wireguard.conf
+sudo sysctl -p /etc/sysctl.d/99-wireguard.conf
+```
+
+内核默认不转发 `wg0` 到网卡的包。不开这一项，客户端只能访问服务器本身，到不了局域网其他机器。
+
+### 3.5 防火墙（ufw）
+
+```bash
+sudo ufw allow <WG_PORT>/udp                    # 放行隧道端口
+sudo ufw allow in on wg0                        # VPN 客户端访问服务器自身服务
+sudo ufw route allow in on wg0 out on <WAN_IF>  # 转发到局域网其他机器
+sudo ufw route allow in on <WAN_IF> out on wg0  # 回程
+```
+
+- 第一条是外部到达 `wg0` 的门；后三条分别对应「到服务器本身」和「转发到局域网再回来」。
+- 默认 `wg0` 入站全放行，等于「VPN 即内网」；要收紧就改成具体端口。
+
+### 3.6 启动并设为开机自启
+
+```bash
+sudo systemctl enable --now wg-quick@wg0
 sudo wg show
 ```
 
-应看到 `interface: wg0`、`listening port: <WG_PORT>`。此时还没有 peer。
+应看到 `interface: wg0`、`listening port: <WG_PORT>`、`public key: ...`。此时还没有 peer，客户端连不上是正常的。
 
 ---
 
 ## 4. 添加设备并交付配置
 
-`wg-peer` 三个子命令：
+原理：服务端只需在 `wg0.conf` 里多一个 `[Peer]`（对方的公钥 + 分配给它的隧道 IP），热加载后生效。客户端配置里放**它自己的私钥**和**服务端的公钥**。
 
-| 命令 | 作用 |
-|---|---|
-| `sudo wg-peer add <name>` | 生成密钥、分配隧道 IP、写 `wg0.conf`、热加载 |
-| `sudo wg-peer rm <name>` | 删除 peer 并热加载 |
-| `sudo wg-peer list` | 名字 / 隧道 IP / 最近握手 / 对端地址 |
-
-`add` 把客户端配置打到**标准输出**、提示信息走**标准错误**；服务器**不保存**客户端配置。
-
-### 4.1 生成配置
-
-在服务器上运行：
+### 4.1 生成客户端密钥
 
 ```bash
-sudo wg-peer add <name>
+wg genkey > client.key
+wg pubkey < client.key > client.pub
 ```
 
-屏幕打印的 `[Interface] ... [Peer] ...` 就是客户端配置，复制保存为 `<name>.conf`。
-想直接落成文件，把标准输出重定向即可（先 `umask 077`，因为配置含私钥）：
+### 4.2 服务端登记
+
+在 `/etc/wireguard/wg0.conf` 末尾追加：
+
+```ini
+[Peer]
+# <name>
+PublicKey  = <client.pub 的内容>
+AllowedIPs = 10.8.0.2/32
+```
+
+`AllowedIPs` 的 `/32` 是分配给这台设备的隧道地址；每台设备必须不同（`10.8.0.3`、`10.8.0.4`…）。
+
+热加载：
 
 ```bash
-umask 077
-sudo wg-peer add <name> > <name>.conf
+sudo wg syncconf wg0 <(sudo wg-quick strip /etc/wireguard/wg0.conf)
 ```
 
-### 4.2 导入与丢失
+`syncconf` 只更新 peer 列表，不重启接口，已有连接不受影响。
+
+### 4.3 写客户端配置
+
+取服务端公钥：
+
+```bash
+sudo wg show wg0 public-key
+```
+
+新建 `<name>.conf`：
+
+```ini
+[Interface]
+PrivateKey = <client.key 的内容>
+Address    = 10.8.0.2/32
+MTU        = 1412
+
+[Peer]
+PublicKey           = <SERVER_PUBLIC_KEY>
+Endpoint            = <DOMAIN>:<WG_PORT>
+AllowedIPs          = <WG_SUBNET>, <LAN_SUBNET>
+PersistentKeepalive = 25
+```
+
+- `AllowedIPs` 必须同时包含隧道网段和局域网网段，否则发往内网的包不会进隧道；
+- 只写这两个网段是**分流模式**；写成 `0.0.0.0/0` 会把所有流量都绕进隧道。
+
+写完可以删掉 `client.key` / `client.pub`——私钥只留在客户端配置里。
+
+### 4.4 导入与丢失
 
 - **手机**：把 `<name>.conf` 发到手机，在文件管理器里点开 → 用 WireGuard 打开 / 导入。
 - **PC**：WireGuard 客户端「从文件导入」。
-- **丢失**：服务器上没有副本，`rm` 后重新 `add` 即可（旧配置失效）。
+- **丢失**：服务器没有副本。删掉 `wg0.conf` 里对应的 `[Peer]` 并热加载，再按本节重新生成一份。
 
 ---
 
@@ -212,17 +265,14 @@ sudo wg-peer add <name> > <name>.conf
 - [ ] 服务端 `sudo wg show` 有 `latest handshake`，收发字节在涨。
 - [ ] 客户端能访问 `<LAN_IP>:<端口>`（本机服务）。
 - [ ] 客户端能访问**另一台**内网机器（验证转发 + NAT）。
-- [ ] `ssh <host> 'sudo wg-peer list'` 能看到该 peer 与最近握手。
 
 ---
 
 ## 6. 日常操作
 
-```bash
-sudo wg-peer list            # 看所有设备
-sudo wg-peer rm <name>       # 撤销设备
-sudo wg-peer add <name>      # 新增设备
-```
+- **查看**：`sudo wg show`（peer、握手、流量），名字对应 `wg0.conf` 里的 `# <name>` 注释。
+- **撤销**：删掉对应的 `[Peer]` 段，重新 `wg syncconf`，其他连接不受影响。
+- **改配置**：改 `wg0.conf` 后 `wg syncconf`（端口等接口级改动则 `systemctl restart wg-quick@wg0`）。
 
 ### 限制某台设备的可达范围
 
@@ -242,12 +292,11 @@ sudo iptables -I FORWARD 2 -i wg0 -s 10.8.0.3 -j DROP
 | 现象 | 最可能原因 | 处理 |
 |---|---|---|
 | 客户端发送有、接收 0；服务端 `wg show` 无握手 | 包没到或端口没通 | 查映射协议是否 **UDP**、`ufw allow <WG_PORT>/udp` |
-| 服务端 `wg show` 根本没有该 peer | 没加载 | 看 `wg-peer add` 是否成功 |
+| 服务端 `wg show` 根本没有该 peer | 没热加载 | 重跑 `wg syncconf` |
 | 握手成功但访问内网机器不通 | 转发或 NAT 缺 | 查 `ip_forward=1`、`MASQUERADE`、两条 `ufw route` |
 | 小页面能开、大文件卡住 | MTU | 下调 MTU（1412 → 1380） |
 | 换个网络就失效 | 公网 IP 变了 | 用域名 + DDNS，或更新客户端 `Endpoint` |
 | 手机只能开一个 VPN | Android 限制 | 关其他 VPN 应用 |
-| `wg-peer: command not found` | 没安装或没 sudo | 确认 `setup.sh` 跑过，且以 sudo 运行 |
 
 ---
 
@@ -255,7 +304,7 @@ sudo iptables -I FORWARD 2 -i wg0 -s 10.8.0.3 -j DROP
 
 **顺序：先摘公网入口，再拆主机，最后清客户端。** 入口没摘就拆主机，会出现「端口映射指向一台已停机的服务器」的中间状态。
 
-改动分三类，还原的工作量不同：
+改动分三类：
 
 | 类别 | 例子 | 还原方式 |
 |---|---|---|
@@ -270,7 +319,6 @@ sudo systemctl disable --now wg-quick@wg0      # 停服务；PostDown 撤销 NAT
 sudo rm -f /etc/wireguard/wg0.conf
 sudo rm -f /etc/sysctl.d/99-wireguard.conf
 sudo sysctl -w net.ipv4.ip_forward=0
-sudo rm -f /usr/local/bin/wg-peer
 sudo ufw delete allow <WG_PORT>/udp
 sudo ufw delete allow in on wg0
 sudo ufw delete route allow in on wg0 out on <WAN_IF>
@@ -294,7 +342,7 @@ sudo apt remove --purge wireguard
 - **公网 IP 会变**。用域名 + DDNS；没有 DDNS 就每次手动改客户端 `Endpoint`。
 - **端口封锁因运营商而异**。换端口重测；80 / 443 / 8080 常被封。
 - **WSL2 做端点有额外问题**，见附录。
-- 安全：只暴露一个 UDP 端口；每台设备独立密钥，丢了就 `wg-peer rm`；客户端 `.conf` 含私钥，不进仓库、不发聊天；`wg-peer` 属于管理员操作，别给不可信的人 sudo。
+- 安全：只暴露一个 UDP 端口；每台设备独立密钥，丢了就删对应的 `[Peer]`；客户端 `.conf` 含私钥，不进仓库、不发聊天；修改 VPN 配置需要 root 权限，别给不可信的人。
 
 ---
 
@@ -302,14 +350,26 @@ sudo apt remove --purge wireguard
 
 **问题**：镜像网络模式下，内核态 WireGuard 收不到入站 UDP。
 
-**机制**：镜像模式在 `src/linux/init/GnsPortTracker.cpp` 通过 seccomp 拦截 `bind()`/`listen()` 向 Windows 宿主登记端口；内核自己创建的 socket 不经过这两个调用，端口未登记，入站包不会被转发。
+**机制**：镜像模式在 `src/linux/init/GnsPortTracker.cpp` 通过 seccomp 拦截 `bind()` / `listen()` 向 Windows 宿主登记端口；内核自己创建的 socket 不经过这两个调用，端口未登记，入站包不会被转发。
 
 **状态**：issue [microsoft/WSL#10842](https://github.com/microsoft/WSL/issues/10842) 自 2023-11 起仍为 **open**，2026-11 在 WSL 3.0.5 / kernel 6.18.58.1 上仍可复现。
 
 **两种解法**：
 
-1. **用户态实现** `wireguard-go`（本仓库 `wsl/` 下的脚本）：socket 由普通进程持有，工作正常；多一个常驻进程，吞吐略低。
-2. **内核实现 + 一次「假绑定」**：接口建立后用用户态尝试绑定同一 UDP 端口，失败（`EADDRINUSE`）但登记已完成；WSL 重启后重做一次。
+1. **假绑定**（轻）：接口建立后，用用户态尝试绑定同一个 UDP 端口。绑定失败（`EADDRINUSE`），但登记已经完成；宿主对账逻辑只要发现还有 socket 占用该端口就会保留登记。
+
+   ```python
+   import socket
+   s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+   try:
+       s.bind(("0.0.0.0", 51820))
+   except OSError:
+       pass   # Address already in use —— 预期之内
+   ```
+
+   **WSL 重启后要重做一次。**
+
+2. **用户态实现** `wireguard-go`：socket 由普通进程持有，工作正常；代价是多一个常驻进程、吞吐略低。
 
 判断是否切到用户态：
 
@@ -319,11 +379,13 @@ ip -d link show wg0
 # 第二行 "wireguard ..." → 内核态
 ```
 
-> `wg-quick` 的 `WG_QUICK_USERSPACE_IMPLEMENTATION` **不是强制开关**，只在「内核接口创建失败」时生效；`wsl/up-userspace.sh` 因此直接手工执行 `wireguard-go` + `wg setconf`。
+> `wg-quick` 的 `WG_QUICK_USERSPACE_IMPLEMENTATION` **不是强制开关**，只在「内核接口创建失败」时生效。
 
-WSL 还需在 Windows 防火墙放行 UDP 入站，并把路由器映射指向笔记本的局域网 IP。
+WSL 还需在 Windows 防火墙放行 UDP 入站，并把路由器映射指向笔记本的局域网 IP：
 
-相关脚本：`wsl/up-userspace.sh`、`wsl/down-userspace.sh`、`wsl/rollback.sh`。
+```powershell
+New-NetFirewallRule -DisplayName "wg-<WG_PORT>" -Direction Inbound -Protocol UDP -LocalPort <WG_PORT> -Action Allow
+```
 
 ---
 
@@ -336,4 +398,4 @@ WSL 还需在 Windows 防火墙放行 UDP 入站，并把路由器映射指向�
 
 ## 变更日志
 
-- 2026-12-17：服务器版重写。`setup.sh` + `wg-peer` 管理；默认交互式交付；外置实例取值到 `local/`；WSL 内容移入附录。
+- 2026-12-17：服务器版重写。按手工步骤讲解原理与操作；外置实例取值到 `local/`；WSL 内容移入附录。
