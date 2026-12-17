@@ -181,28 +181,25 @@ sudo wg show
 | `sudo wg-peer rm <name>` | 删除 peer 并热加载 |
 | `sudo wg-peer list` | 名字 / 隧道 IP / 最近握手 / 对端地址 |
 
-`add` 只把客户端配置打到 **stdout**，提示信息走 **stderr**；服务器**不保存**客户端配置。
+`add` 把客户端配置打到**标准输出**、提示信息走**标准错误**；服务器**不保存**客户端配置。
 
-### 4.1 默认：交互式生成（推荐）
+### 4.1 生成配置
+
+在服务器上运行：
 
 ```bash
-ssh <host>
 sudo wg-peer add <name>
 ```
 
-屏幕上会打印 `[Interface] ... [Peer] ...` —— 复制下来，本地保存为 `<name>.conf`。
-
-### 4.2 备选：本机一条命令落成文件
+屏幕打印的 `[Interface] ... [Peer] ...` 就是客户端配置，复制保存为 `<name>.conf`。
+想直接落成文件，把标准输出重定向即可（先 `umask 077`，因为配置含私钥）：
 
 ```bash
-read -rsp 'sudo 密码: ' PW; echo
-ssh <host> "sudo -S -p '' wg-peer add <name>" <<<"$PW" > <name>.conf
-unset PW
+umask 077
+sudo wg-peer add <name> > <name>.conf
 ```
 
-原因：ssh 远程命令**没有终端**，`sudo` 默认要从终端读密码会报错；`-S` 让它从标准输入读。
-
-### 4.3 导入与丢失
+### 4.2 导入与丢失
 
 - **手机**：把 `<name>.conf` 发到手机，在文件管理器里点开 → 用 WireGuard 打开 / 导入。
 - **PC**：WireGuard 客户端「从文件导入」。
